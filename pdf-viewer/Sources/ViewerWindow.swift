@@ -40,7 +40,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         shouldCascadeWindows = false
         buildContent(in: window)
         buildToolbar(in: window)
-        window.contentMinSize = CGSize(width: 480, height: 320)
+        window.contentMinSize = CGSize(width: 420, height: 320)
         if !window.setFrameUsingName("viewer") { window.center() }
         window.setFrameAutosaveName("viewer")
         window.delegate = self
@@ -83,7 +83,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         sidebarItem.maximumThickness = 340
         sidebarItem.canCollapse = true
         let contentItem = NSSplitViewItem(viewController: content)
-        contentItem.minimumThickness = 300
+        contentItem.minimumThickness = 420  // 창이 이보다 좁아지면 사이드바가 저절로 접힌다
         split.addSplitViewItem(sidebarItem)
         split.addSplitViewItem(contentItem)
         split.splitView.dividerStyle = .thin
@@ -454,6 +454,7 @@ extension ViewerWindowController: NSToolbarDelegate {
         group.label = label
         group.paletteLabel = label
         group.autovalidates = false
+        if mode == .momentary { group.controlRepresentation = .expanded }
         for (item, part) in zip(group.subitems, parts) {
             item.toolTip = part.label
             item.autovalidates = false

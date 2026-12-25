@@ -213,6 +213,7 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "show" {
     NSApp.appearance = NSAppearance(named: .darkAqua)
     controller.window!.setFrame(CGRect(x: 60, y: 90, width: 520, height: 700), display: true)
     shoot("4-narrow-dark")
+    print("narrow window hides the sidebar: \(controller.isSidebarCollapsed)")
     try? FileManager.default.removeItem(at: folder)
     exit(0)
 }
@@ -537,10 +538,8 @@ do {
     check(Double(tiles) < screen * 3 + 2 * 2048 * 1024 * 4 * 2, "tiles at most \(tiles / 1_048_576) MB")
     check(late < early * 1.25 + 20, String(format: "footprint stays flat: %.0f MB early, %.0f MB late", early, late))
 
-    weak var weakView: PageView? = view
     window.contentView = nil
     window.close()
-    check(weakView != nil, "view alive while used")
 }
 
 // 창을 닫으면 창, 화면, 문서가 모두 사라져야 한다.

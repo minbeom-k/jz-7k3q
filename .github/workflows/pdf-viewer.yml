@@ -22,11 +22,63 @@ jobs:
       - name: Memory
         if: always()
         run: for mode in slim keep pdfview; do ./build/tests bench $mode; done
-      - name: Screenshots
+      - name: Drive
         if: always()
         run: |
           mkdir -p /tmp/shots
           ./build/tests show /tmp/shots
+          (./build/tests bench slim & sleep 22; footprint tests | head -40)
+          cat > /tmp/make.swift <<'SWIFT'
+          import AppKit
+          import PDFKit
+          if CommandLine.arguments[1] == "count" {
+            let d = PDFDocument(url: URL(fileURLWithPath: "/tmp/sample.pdf"))!
+            print("DRIVE saved highlights:", (0..<d.pageCount).map { d.page(at: $0)!.annotations.filter { $0.type == "Highlight" }.count }); exit(0)
+          }
+          if CommandLine.arguments[1] == "make" {
+            var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+            let c = CGContext(URL(fileURLWithPath: "/tmp/sample.pdf") as CFURL, mediaBox: &box, nil)!
+            for i in 1...12 {
+              c.beginPDFPage(nil); NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+              for l in 0..<24 { ("maximal operator bounded page \(i)" as NSString).draw(at: CGPoint(x: 60, y: 740 - 30 * l), withAttributes: [.font: NSFont(name: "Helvetica", size: 28)!]) }
+              c.endPDFPage()
+            }
+            c.closePDF(); exit(0)
+          }
+          func post(_ t: CGEventType, _ p: CGPoint, _ n: Int64 = 1) {
+            let e = CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: p, mouseButton: .left)!
+            e.setIntegerValueField(.mouseEventClickState, value: n); e.post(tap: .cghidEventTap); usleep(60000)
+          }
+          let a = CommandLine.arguments.dropFirst(2).map { Double($0)! }, p = CGPoint(x: a[0], y: a[1])
+          if CommandLine.arguments[1] == "double" { for n in [1, 2] as [Int64] { post(.leftMouseDown, p, n); post(.leftMouseUp, p, n) } }
+          else { let q = CGPoint(x: a[2], y: a[3]); post(.leftMouseDown, p)
+            for s in 1...10 { post(.leftMouseDragged, CGPoint(x: p.x + (q.x - p.x) * Double(s) / 10, y: p.y + (q.y - p.y) * Double(s) / 10)) }
+            post(.leftMouseUp, q) }
+          SWIFT
+          swiftc /tmp/make.swift -o /tmp/drive
+          /tmp/drive make
+          open -a "$PWD/build/SlimPDF.app" /tmp/sample.pdf; sleep 5
+          se() { osascript -e "tell application \"System Events\" to $1" 2>&1 | sed 's/^/DRIVE /'; sleep 1; }
+          shot() { sleep 1; screencapture -x /tmp/shots/$1.png; }
+          se 'tell process "SlimPDF" to set position of window 1 to {0, 30}'
+          se 'tell process "SlimPDF" to set size of window 1 to {1000, 700}'
+          /tmp/drive double 600 300; sleep 1
+          se 'keystroke "h" using {command down, control down}'
+          se 'keystroke "h" using {command down, control down}'
+          /tmp/drive drag 400 420 800 420; sleep 1
+          shot 5-app-highlight
+          se 'key code 53'
+          se 'keystroke "f" using command down'
+          se 'keystroke "page 3"'
+          se 'keystroke "2" using command down'
+          shot 6-app-find-two
+          se 'key code 53'
+          se 'keystroke "s" using command down'; sleep 2
+          /tmp/drive count
+          se 'keystroke "p" using command down'; sleep 4
+          shot 7-app-print
+          footprint SlimPDF | grep -i footprint | head -2 || true
+          ls ~/Library/Logs/DiagnosticReports | grep -i slim || true
           for f in /tmp/shots/*.png; do
             sips -Z 1300 -s format jpeg -s formatOptions 55 "$f" --out "${f%.png}.jpg" >/dev/null
             echo "SHOT $(basename "$f" .png) $(base64 -i "${f%.png}.jpg" | tr -d '\n')"

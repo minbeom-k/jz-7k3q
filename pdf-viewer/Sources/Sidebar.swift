@@ -130,7 +130,7 @@ final class SidebarController: NSViewController {
             var current: Int?
             for row in 0..<outlineView.numberOfRows {
                 if case .page(let page, _)? = (outlineView.item(atRow: row) as? OutlineNode)?.target?.kind,
-                   page <= visiblePages.upperBound { current = row }
+                   page <= visiblePages.lowerBound { current = row }
             }
             guard let row = current else { return outlineView.deselectAll(nil) }
             // 한 쪽에 절이 여럿이면, 방금 누른 절의 강조를 뺏지 않는다.

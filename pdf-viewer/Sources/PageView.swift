@@ -76,6 +76,7 @@ final class PageView: NSView {
     private var zoomSettles: DispatchWorkItem?
     private var idleCleanup: DispatchWorkItem?
     private var lastViewport = CGSize.zero
+    private var lastOffset = CGPoint.zero
     private var wheelTravel: CGFloat = 0
     private var wheelTurned = false
     private var lastTurn = TimeInterval(0)
@@ -257,12 +258,14 @@ final class PageView: NSView {
     }
 
     @objc private func resized() {
-        guard clip != nil, viewport.size != lastViewport else { return }
-        let anchor = topPosition
+        guard let clip = clip, viewport.size != lastViewport else { return }
+        // 여백이 바뀌기 전에 맨 위에 보이던 자리를, 바뀐 뒤의 맨 위로 옮긴다.
+        let anchor = position(at: CGPoint(x: clip.bounds.minX + lastOffset.x, y: clip.bounds.minY + lastOffset.y))
         lastViewport = viewport.size
+        lastOffset = viewportOffset
         if fit == .none {
             layoutPages()
-            update()
+            scroll(to: anchor)
         } else {
             applyScale(fittingScale, keeping: anchor)
         }
