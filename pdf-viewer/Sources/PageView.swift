@@ -1,5 +1,15 @@
 import AppKit
 
+struct PageLayout: Equatable {
+    var twoUp = false
+    /// 두 쪽 보기에서 첫 쪽을 책 표지처럼 오른쪽에 혼자 둔다.
+    var cover = false
+    /// 끄면 한 번에 한 줄(한 쪽이나 두 쪽)만 보여 준다.
+    var continuous = true
+}
+
+enum Fit: Int { case none, width, page }
+
 /// 쪽을 세로로 이어 보여 준다. 보이는 곳 근처의 조각(tile)만 메모리에 두고, 멀어진 조각은 바로 버린다.
 final class PageView: NSView {
     struct Position { var page: Int; var point: CGPoint }
@@ -28,31 +38,47 @@ final class PageView: NSView {
 
     private static let tilePixels = CGSize(width: 2048, height: 1024)
     private static let gap: CGFloat = 10
+    private static let spine: CGFloat = 2  // 마주 보는 두 쪽 사이
     private static let scaleRange: ClosedRange<CGFloat> = 0.1...10
     private static let previewPixels: CGFloat = 500
     private static let previewLimit = 24
 
     private(set) var file: PDFFile
     private(set) var scale: CGFloat = 1
-    private(set) var fitsWidth = true
+    private(set) var fit = Fit.width
+    private(set) var pageLayout = PageLayout()
+    private var shownRow = 0  // 연속 스크롤을 껐을 때 보이는 줄
     var inverted = false { didSet { if inverted != oldValue { redrawEverything() } } }
     var onChange: (() -> Void)?
 
+    /// 형광펜을 바꾼 값과 되돌리기 메뉴에 쓸 이름을 넘긴다.
+    var onEdit: ((Edits, String) -> Void)?
+    var highlightColor = HighlightColor.yellow
+    /// 켜 두면 글자를 드래그하는 대로 칠한다.
+    var highlightMode = false { didSet { onChange?() } }
+
     private var heightsBefore: [CGFloat] = []
     private var widest: CGFloat = 0
-    private var typicalWidth: CGFloat = 0
+    private var typical = CGSize.zero
 
     private var pageLayers: [Int: PageLayer] = [:]
     private var previews: [Int: CGImage] = [:]
     private var previewOrder: [Int] = []
     private var links: [Int: [Link]] = [:]
+    private var savedHighlights: [Int: [SavedHighlight]] = [:]
+    private(set) var edits = Edits()
+    private(set) var selectedHighlight: (page: Int, id: HighlightID)?
     private var jobs: [Job] = []
     private var rendering = false
     private var generation = 0
-    private var epoch = 0  // 파일을 다시 읽거나 색을 뒤집으면 올라간다
+    private var fileEpoch = 0  // 파일을 다시 읽으면 올라간다
+    private var drawEpoch = 0  // 전에 그린 미리보기를 못 쓰게 되면 올라간다
     private var zoomSettles: DispatchWorkItem?
     private var idleCleanup: DispatchWorkItem?
-    private var lastClipSize = CGSize.zero
+    private var lastViewport = CGSize.zero
+    private var wheelTravel: CGFloat = 0
+    private var wheelTurned = false
+    private var lastTurn = TimeInterval(0)
     private var suspended = false
 
     private(set) var selection: TextSelection?
@@ -61,6 +87,8 @@ final class PageView: NSView {
     private var nextSelection: TextPosition?
     private var selectionID = 0
     private var pressedLink: Link?
+    private var dragged = false
+    private var highlightWhenSelected = false
     private var hits: [Int: [(number: Int, rects: [CGRect])]] = [:]
     private var currentHit: Int?
 
@@ -90,34 +118,69 @@ final class PageView: NSView {
 
     private func measure() {
         heightsBefore = [0]
-        heightsBefore.reserveCapacity(file.pages.count + 1)
-        for page in file.pages { heightsBefore.append(heightsBefore.last! + page.size.height) }
-        let widths = file.pages.map(\.size.width).sorted()
-        widest = widths.last ?? 612
-        typicalWidth = widths[widths.count / 2]
+        for row in 0..<rowCount {
+            heightsBefore.append(heightsBefore.last! + pages(inRow: row).map { file.pages[$0].size.height }.max()!)
+        }
+        let widths = file.pages.map(\.size.width).sorted(), heights = file.pages.map(\.size.height).sorted()
+        widest = widths.last!
+        typical = CGSize(width: widths[widths.count / 2], height: heights[heights.count / 2])
+        shownRow = min(shownRow, rowCount - 1)
     }
 
-    private func top(of page: Int) -> CGFloat { Self.gap * CGFloat(page + 1) + heightsBefore[page] * scale }
+    private var columns: CGFloat { pageLayout.twoUp ? 2 : 1 }
+    private var rowCount: Int { row(of: file.pages.count - 1) + 1 }
 
-    private func frame(of page: Int) -> CGRect {
-        let size = file.pages[page].size
-        let width = size.width * scale
+    private func row(of page: Int) -> Int {
+        guard pageLayout.twoUp else { return page }
+        return pageLayout.cover ? (page + 1) / 2 : page / 2
+    }
+
+    private func pages(inRow row: Int) -> ClosedRange<Int> {
+        guard pageLayout.twoUp else { return row...row }
+        let first = pageLayout.cover ? 2 * row - 1 : 2 * row
+        return max(first, 0)...min(first + 1, file.pages.count - 1)
+    }
+
+    private func isOnRight(_ page: Int) -> Bool { (page % 2 == 1) != pageLayout.cover }
+
+    private var shownRows: ClosedRange<Int> { pageLayout.continuous ? 0...(rowCount - 1) : shownRow...shownRow }
+
+    private var contentHeight: CGFloat {
+        let rows = shownRows
+        return (heightsBefore[rows.upperBound + 1] - heightsBefore[rows.lowerBound]) * scale
+            + Self.gap * CGFloat(rows.count + 1)
+    }
+
+    private func top(ofRow row: Int) -> CGFloat {
+        let first = shownRows.lowerBound
+        return max(0, (bounds.height - contentHeight) / 2) + Self.gap * CGFloat(row - first + 1)
+            + (heightsBefore[row] - heightsBefore[first]) * scale
+    }
+
+    func frame(of page: Int) -> CGRect {
+        let size = CGSize(width: file.pages[page].size.width * scale, height: file.pages[page].size.height * scale)
         func snap(_ value: CGFloat) -> CGFloat { (value * backing).rounded() / backing }
-        return CGRect(x: snap(max(Self.gap, (bounds.width - width) / 2)), y: snap(top(of: page)),
-                      width: width, height: size.height * scale)
+        let x: CGFloat
+        if pageLayout.twoUp {
+            x = isOnRight(page) ? bounds.width / 2 + Self.spine / 2 : bounds.width / 2 - Self.spine / 2 - size.width
+        } else {
+            x = max(Self.gap, (bounds.width - size.width) / 2)
+        }
+        return CGRect(origin: CGPoint(x: snap(x), y: snap(top(ofRow: row(of: page)))), size: size)
     }
 
-    private func page(atY y: CGFloat) -> Int {
-        var low = 0, high = file.pages.count - 1
+    private func row(atY y: CGFloat) -> Int {
+        var low = shownRows.lowerBound, high = shownRows.upperBound
         while low < high {
             let middle = (low + high + 1) / 2
-            if top(of: middle) <= y { low = middle } else { high = middle - 1 }
+            if top(ofRow: middle) <= y { low = middle } else { high = middle - 1 }
         }
         return low
     }
 
     private func position(at point: CGPoint) -> Position {
-        let index = page(atY: point.y)
+        let candidates = pages(inRow: row(atY: point.y))
+        let index = candidates.count == 2 && point.x >= bounds.width / 2 ? candidates.upperBound : candidates.lowerBound
         let origin = frame(of: index).origin
         return Position(page: index, point: CGPoint(x: (point.x - origin.x) / scale, y: (point.y - origin.y) / scale))
     }
@@ -127,21 +190,46 @@ final class PageView: NSView {
         return CGPoint(x: origin.x + position.point.x * scale, y: origin.y + position.point.y * scale)
     }
 
+    /// 도구 막대에 가린 부분을 뺀, 실제로 읽을 수 있는 영역
+    var viewport: CGRect {
+        guard let clip = clip else { return .zero }
+        let insets = clip.contentInsets
+        return CGRect(x: clip.bounds.minX + insets.left, y: clip.bounds.minY + insets.top,
+                      width: max(0, clip.bounds.width - insets.left - insets.right),
+                      height: max(0, clip.bounds.height - insets.top - insets.bottom))
+    }
+
+    private var viewportOffset: CGPoint {
+        CGPoint(x: clip?.contentInsets.left ?? 0, y: clip?.contentInsets.top ?? 0)
+    }
+
     private func layoutPages() {
-        guard let clip = clip else { return }
-        let count = file.pages.count
-        let size = CGSize(width: max(clip.bounds.width, widest * scale + 2 * Self.gap),
-                          height: max(clip.bounds.height, heightsBefore[count] * scale + Self.gap * CGFloat(count + 1)))
+        let viewport = self.viewport
+        let size = CGSize(width: max(viewport.width, widest * columns * scale + Self.spine * (columns - 1) + 2 * Self.gap),
+                          height: max(viewport.height, contentHeight))
         if frame.size != size { setFrameSize(size) }
     }
 
     private var fittingScale: CGFloat {
-        guard let clip = clip, clip.bounds.width > 4 * Self.gap else { return scale }
-        return clamp((clip.bounds.width - 2 * Self.gap) / typicalWidth)
+        let viewport = self.viewport
+        guard viewport.width > 4 * Self.gap, viewport.height > 4 * Self.gap else { return scale }
+        let width = (viewport.width - 2 * Self.gap - Self.spine * (columns - 1)) / (typical.width * columns)
+        return clamp(fit == .page ? min(width, (viewport.height - 2 * Self.gap) / typical.height) : width)
     }
 
     private func clamp(_ value: CGFloat) -> CGFloat {
         min(max(value, Self.scaleRange.lowerBound), Self.scaleRange.upperBound)
+    }
+
+    func setLayout(_ newLayout: PageLayout) {
+        guard newLayout != pageLayout else { return }
+        let page = currentPage
+        pageLayout = newLayout
+        measure()
+        shownRow = row(of: page)
+        if fit == .none { layoutPages() } else { applyScale(fittingScale, keeping: topPosition) }
+        goToPage(page)
+        onChange?()
     }
 
     override func viewDidMoveToSuperview() {
@@ -162,29 +250,43 @@ final class PageView: NSView {
         update()
     }
 
-    @objc private func scrolled() { update(); onChange?() }
+    @objc private func scrolled() {
+        // 찾기 막대가 나타나면 클립 뷰의 크기는 그대로이고 여백만 바뀐다.
+        if viewport.size != lastViewport { resized() } else { update() }
+        onChange?()
+    }
 
     @objc private func resized() {
-        guard let clip = clip, clip.bounds.size != lastClipSize else { return }
-        let anchor = position(at: clip.bounds.origin)
-        lastClipSize = clip.bounds.size
-        if fitsWidth {
-            applyScale(fittingScale, keeping: anchor, at: .zero)
-        } else {
+        guard clip != nil, viewport.size != lastViewport else { return }
+        let anchor = topPosition
+        lastViewport = viewport.size
+        if fit == .none {
             layoutPages()
             update()
+        } else {
+            applyScale(fittingScale, keeping: anchor)
         }
     }
 
     // MARK: 이동
 
     var pageCount: Int { file.pages.count }
-    var currentPage: Int { page(atY: visibleRect.midY) }
-    var topPosition: Position { position(at: clip?.bounds.origin ?? .zero) }
+    /// 화면 가운데에 있는 줄의 첫 쪽
+    var currentPage: Int { currentPages.lowerBound }
+    var currentPages: ClosedRange<Int> { pages(inRow: row(atY: viewport.midY)) }
+    var topPosition: Position { position(at: viewport.origin) }
 
-    func scroll(to position: Position, offset: CGPoint = .zero) {
+    private func show(rowOf page: Int) {
+        guard !pageLayout.continuous, row(of: page) != shownRow else { return }
+        shownRow = row(of: page)
+        layoutPages()
+    }
+
+    /// `offset`은 클립 뷰 왼쪽 위에서 잰 거리다.
+    func scroll(to position: Position, offset: CGPoint? = nil) {
         let index = min(max(position.page, 0), pageCount - 1)
-        let point = viewPoint(Position(page: index, point: position.point))
+        show(rowOf: index)
+        let point = viewPoint(Position(page: index, point: position.point)), offset = offset ?? viewportOffset
         scroll(origin: CGPoint(x: point.x - offset.x, y: point.y - offset.y))
     }
 
@@ -197,8 +299,21 @@ final class PageView: NSView {
     }
 
     func goToPage(_ index: Int) {
-        scroll(origin: CGPoint(x: clip?.bounds.minX ?? 0,
-                               y: top(of: min(max(index, 0), pageCount - 1)) - Self.gap))
+        let index = min(max(index, 0), pageCount - 1)
+        show(rowOf: index)
+        scroll(origin: CGPoint(x: clip?.bounds.minX ?? 0, y: top(ofRow: row(of: index)) - Self.gap - viewportOffset.y))
+        onChange?()
+    }
+
+    @objc func goToPreviousPage(_ sender: Any?) { turn(by: -1) }
+    @objc func goToNextPage(_ sender: Any?) { turn(by: 1) }
+
+    private func turn(by step: Int, toBottom: Bool = false) {
+        let current = row(atY: viewport.minY + Self.gap + 1)
+        let next = min(max(current + step, 0), rowCount - 1)
+        guard next != current else { return }
+        goToPage(pages(inRow: next).lowerBound)
+        if toBottom { scroll(origin: CGPoint(x: clip?.bounds.minX ?? 0, y: bounds.height)) }
     }
 
     /// 돌아올 자리를 남기고 이동한다.
@@ -206,23 +321,30 @@ final class PageView: NSView {
         backStack.append(topPosition)
         forwardStack.removeAll()
         if let point = point {
+            show(rowOf: index)
             let y = viewPoint(Position(page: index, point: point)).y
-            scroll(origin: CGPoint(x: clip?.bounds.minX ?? 0, y: y - 30))
+            scroll(origin: CGPoint(x: clip?.bounds.minX ?? 0, y: y - 30 - viewportOffset.y))
+            onChange?()
         } else {
             goToPage(index)
         }
     }
 
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
     @objc func goBack(_ sender: Any?) {
         guard let position = backStack.popLast() else { return }
         forwardStack.append(topPosition)
         scroll(to: position)
+        onChange?()
     }
 
     @objc func goForward(_ sender: Any?) {
         guard let position = forwardStack.popLast() else { return }
         backStack.append(topPosition)
         scroll(to: position)
+        onChange?()
     }
 
     func follow(_ target: Target) {
@@ -234,29 +356,34 @@ final class PageView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard let clip = clip else { return }
-        let origin = clip.bounds.origin
-        let screen = max(clip.bounds.height - 40, 40)
-        func move(_ dx: CGFloat, _ dy: CGFloat) { scroll(origin: CGPoint(x: origin.x + dx, y: origin.y + dy)) }
+        let origin = clip.bounds.origin, viewport = self.viewport
+        let screen = max(viewport.height - 40, 40)
+        func move(_ dy: CGFloat) {
+            let atEdge = dy > 0 ? viewport.maxY >= bounds.height - 1 : viewport.minY <= 1
+            if !pageLayout.continuous, atEdge { return turn(by: dy > 0 ? 1 : -1, toBottom: dy < 0) }
+            scroll(origin: CGPoint(x: origin.x, y: origin.y + dy))
+        }
         switch event.keyCode {
-        case 49: move(0, event.modifierFlags.contains(.shift) ? -screen : screen)
-        case 121: move(0, screen)
-        case 116: move(0, -screen)
-        case 125: move(0, 60)
-        case 126: move(0, -60)
-        case 123: goToPage(topPage - 1)
-        case 124: goToPage(topPage + 1)
+        case 49: move(event.modifierFlags.contains(.shift) ? -screen : screen)
+        case 121: move(screen)
+        case 116: move(-screen)
+        case 125: move(60)
+        case 126: move(-60)
+        case 123: turn(by: -1)
+        case 124: turn(by: 1)
         case 115: goToPage(0)
-        case 119: move(0, bounds.height)
+        case 119: goToPage(pageCount - 1)
+        case 51, 117: deleteHighlight(nil)
+        case 53 where highlightMode: highlightMode = false
         default: super.keyDown(with: event)
         }
     }
 
-    private var topPage: Int { page(atY: (clip?.bounds.minY ?? 0) + Self.gap + 1) }
-
     // MARK: 확대와 축소
 
-    private func applyScale(_ newScale: CGFloat, keeping anchor: Position, at offset: CGPoint) {
+    private func applyScale(_ newScale: CGFloat, keeping anchor: Position, at offset: CGPoint? = nil) {
         scale = clamp(newScale)
+        show(rowOf: min(anchor.page, pageCount - 1))
         layoutPages()
         zoomSettles?.cancel()
         let settle = DispatchWorkItem { [weak self] in
@@ -273,27 +400,30 @@ final class PageView: NSView {
 
     func zoom(to newScale: CGFloat, around point: CGPoint? = nil) {
         guard let clip = clip else { return }
-        fitsWidth = false
-        let point = point ?? CGPoint(x: clip.bounds.midX, y: clip.bounds.midY)
+        fit = .none
+        let point = point ?? CGPoint(x: viewport.midX, y: viewport.midY)
         let offset = CGPoint(x: point.x - clip.bounds.minX, y: point.y - clip.bounds.minY)
         applyScale(newScale, keeping: position(at: point), at: offset)
     }
 
-    func restore(position: Position, scale: CGFloat?) {
-        if let scale = scale {
-            fitsWidth = false
-            applyScale(scale, keeping: position, at: .zero)
-        } else {
-            scroll(to: position)
-        }
+    func restore(position: Position, layout: PageLayout, fit newFit: Fit, scale newScale: CGFloat) {
+        pageLayout = layout
+        fit = newFit
+        measure()
+        applyScale(fit == .none ? newScale : fittingScale, keeping: position)
     }
 
     @objc func zoomIn(_ sender: Any?) { zoom(to: scale * 1.2) }
     @objc func zoomOut(_ sender: Any?) { zoom(to: scale / 1.2) }
     @objc func zoomToActualSize(_ sender: Any?) { zoom(to: 1) }
-    @objc func zoomToFitWidth(_ sender: Any?) {
-        fitsWidth = true
-        applyScale(fittingScale, keeping: topPosition, at: .zero)
+    @objc func zoomToFitWidth(_ sender: Any?) { setFit(.width) }
+    @objc func zoomToFitPage(_ sender: Any?) { setFit(.page) }
+
+    private func setFit(_ newFit: Fit) {
+        let page = currentPage, position = topPosition
+        fit = newFit
+        applyScale(fittingScale, keeping: position)
+        if fit == .page { goToPage(page) }
     }
 
     override func magnify(with event: NSEvent) {
@@ -301,8 +431,26 @@ final class PageView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard event.modifierFlags.contains(.command) else { return super.scrollWheel(with: event) }
-        zoom(to: scale * (1 + event.scrollingDeltaY * 0.01), around: convert(event.locationInWindow, from: nil))
+        if event.modifierFlags.contains(.command) {
+            return zoom(to: scale * (1 + event.scrollingDeltaY * 0.01), around: convert(event.locationInWindow, from: nil))
+        }
+        if event.phase == .began { wheelTravel = 0; wheelTurned = false }
+        let delta = event.scrollingDeltaY
+        let atEdge = delta < 0 ? viewport.maxY >= bounds.height - 1 : viewport.minY <= 1
+        guard !pageLayout.continuous, atEdge, abs(delta) > abs(event.scrollingDeltaX) else {
+            return super.scrollWheel(with: event)
+        }
+        // 한 번 쓸면 한 장만 넘긴다. 관성으로 들어오는 이벤트는 버린다.
+        guard event.momentumPhase.isEmpty else { return }
+        if event.phase.isEmpty {
+            guard event.timestamp - lastTurn > 0.25 else { return }
+        } else {
+            wheelTravel += delta
+            guard !wheelTurned, abs(wheelTravel) > 30 else { return }
+            wheelTurned = true
+        }
+        lastTurn = event.timestamp
+        turn(by: delta < 0 ? 1 : -1, toBottom: delta > 0)
     }
 
     // MARK: 조각 관리
@@ -313,7 +461,9 @@ final class PageView: NSView {
         return visible.insetBy(dx: -visible.width * screens / 2, dy: -visible.height * screens)
     }
 
-    private func pages(in rect: CGRect) -> ClosedRange<Int> { page(atY: rect.minY)...page(atY: max(rect.minY, rect.maxY)) }
+    private func pages(in rect: CGRect) -> ClosedRange<Int> {
+        pages(inRow: row(atY: rect.minY)).lowerBound...pages(inRow: row(atY: max(rect.minY, rect.maxY))).upperBound
+    }
 
     private func update() {
         guard !suspended, clip != nil else { return }
@@ -330,6 +480,7 @@ final class PageView: NSView {
             pageLayers[index] = nil
         }
         links = links.filter { kept.contains($0.key) }
+        savedHighlights = savedHighlights.filter { kept.contains($0.key) }
 
         for index in kept {
             let pageLayer = pageLayers[index] ?? makePageLayer(index)
@@ -355,12 +506,17 @@ final class PageView: NSView {
         pageLayer.preview.contents = previews[index]
         layer?.addSublayer(pageLayer)
         pageLayers[index] = pageLayer
-        let requestEpoch = epoch
-        file.text.links(on: index) { [weak self] links in
-            guard let self = self, self.epoch == requestEpoch, self.pageLayers[index] != nil else { return }
-            self.links[index] = links
-        }
+        loadItems(on: index)
         return pageLayer
+    }
+
+    private func loadItems(on index: Int) {
+        let requestEpoch = fileEpoch
+        file.text.items(on: index) { [weak self] links, highlights in
+            guard let self = self, self.fileEpoch == requestEpoch, self.pageLayers[index] != nil else { return }
+            self.links[index] = links
+            self.savedHighlights[index] = highlights
+        }
     }
 
     private func pixelRect(of key: TileKey) -> CGRect {
@@ -415,14 +571,14 @@ final class PageView: NSView {
         guard !jobs.isEmpty else { return scheduleIdleCleanup() }
         idleCleanup?.cancel()
         rendering = true
-        let requestEpoch = epoch
+        let requestEpoch = drawEpoch
         switch jobs.removeFirst() {
         case .tile(let key):
             let pixels = pixelRect(of: key), pixelScale = scale * backing
             file.renderer.render(page: key.page, scale: pixelScale, pixels: pixels, inverted: inverted) { [weak self] image in
                 guard let self = self else { return }
                 self.rendering = false
-                if self.epoch == requestEpoch, key.generation == self.generation {
+                if self.drawEpoch == requestEpoch, key.generation == self.generation {
                     self.install(image, for: key, unitRect: pixels.applying(CGAffineTransform(scaleX: 1 / pixelScale, y: 1 / pixelScale)))
                 }
                 self.renderNext()
@@ -435,7 +591,7 @@ final class PageView: NSView {
             file.renderer.render(page: index, scale: previewScale, pixels: pixels, inverted: inverted) { [weak self] image in
                 guard let self = self else { return }
                 self.rendering = false
-                if self.epoch == requestEpoch, let image = image { self.storePreview(image, for: index) }
+                if self.drawEpoch == requestEpoch, let image = image { self.storePreview(image, for: index) }
                 self.renderNext()
             }
         }
@@ -502,7 +658,7 @@ final class PageView: NSView {
     }
 
     private func redrawEverything() {
-        epoch += 1
+        drawEpoch += 1
         generation += 1
         previews.removeAll()
         previewOrder.removeAll()
@@ -510,6 +666,19 @@ final class PageView: NSView {
             pageLayer.backgroundColor = inverted ? .black : .white
             pageLayer.preview.contents = nil
         }
+        update()
+    }
+
+    /// 바뀐 쪽만 다시 그린다. 새로 그릴 때까지는 전에 그린 것이 남아 있다.
+    func show(_ newEdits: Edits) {
+        let changed = newEdits.pagesChanged(from: edits)
+        edits = newEdits
+        selectedHighlight = nil
+        file.renderer.setEdits(newEdits)
+        drawEpoch += 1
+        generation += 1
+        for page in changed { previews[page] = nil }
+        previewOrder.removeAll { changed.contains($0) }
         update()
     }
 
@@ -525,20 +694,17 @@ final class PageView: NSView {
             pageLayers[index] = nil
         }
         links.removeAll()
+        savedHighlights.removeAll()
+        edits = Edits()
         clearSelection()
         setHits([], current: nil)
-        epoch += 1
+        fileEpoch += 1
+        drawEpoch += 1
         generation += 1
         previews.removeAll()
         previewOrder.removeAll()
-        let currentEpoch = epoch
-        for index in pageLayers.keys {
-            newFile.text.links(on: index) { [weak self] links in
-                guard let self = self, self.epoch == currentEpoch, self.pageLayers[index] != nil else { return }
-                self.links[index] = links
-            }
-        }
-        if fitsWidth { scale = fittingScale }
+        pageLayers.keys.forEach(loadItems)
+        if fit != .none { scale = fittingScale }
         layoutPages()
         scroll(to: position)
         onChange?()
@@ -557,13 +723,17 @@ final class PageView: NSView {
     }
 
     func reveal(_ hit: SearchHit) {
-        guard let rect = hit.rects.first, let clip = clip else { return }
+        guard let rect = hit.rects.first else { return }
+        show(rowOf: hit.page)
+        let viewport = self.viewport
         let point = viewPoint(Position(page: hit.page, point: rect.origin))
         let inView = CGRect(origin: point, size: CGSize(width: rect.width * scale, height: rect.height * scale))
-        guard !clip.bounds.insetBy(dx: 0, dy: 20).contains(inView) else { return }
-        let x = inView.minX < clip.bounds.minX || inView.maxX > clip.bounds.maxX
-            ? inView.midX - clip.bounds.width / 2 : clip.bounds.minX
-        scroll(origin: CGPoint(x: x, y: inView.midY - clip.bounds.height / 3))
+        guard !viewport.insetBy(dx: 0, dy: 20).contains(inView) else { return }
+        let sideways = inView.minX < viewport.minX || inView.maxX > viewport.maxX
+        let offset = viewportOffset
+        scroll(origin: CGPoint(x: (sideways ? inView.midX - viewport.width / 2 : viewport.minX) - offset.x,
+                               y: inView.midY - viewport.height / 3 - offset.y))
+        onChange?()
     }
 
     private func redrawMarks() {
@@ -574,20 +744,26 @@ final class PageView: NSView {
     }
 
     private func layoutMarks(on index: Int, in pageLayer: PageLayer) {
-        var marks: [(CGRect, CGColor)] = []
+        var marks: [(rect: CGRect, fill: CGColor, isOutline: Bool)] = []
         for hit in hits[index] ?? [] {
             let color = (hit.number == currentHit ? NSColor.systemOrange : .systemYellow).withAlphaComponent(0.45).cgColor
-            marks += hit.rects.map { ($0, color) }
+            marks += hit.rects.map { ($0, color, false) }
         }
         let selected = NSColor.systemBlue.withAlphaComponent(0.3).cgColor
-        marks += (selection?.rects[index] ?? []).map { ($0, selected) }
+        marks += (selection?.rects[index] ?? []).map { ($0, selected, false) }
+        if let chosen = selectedHighlight, chosen.page == index {
+            let outline = highlights(on: index).first { $0.id == chosen.id }?.rects ?? []
+            marks += outline.map { ($0, NSColor.controlAccentColor.cgColor, true) }
+        }
 
         let container = pageLayer.marks
         while (container.sublayers?.count ?? 0) > marks.count { container.sublayers?.last?.removeFromSuperlayer() }
         while (container.sublayers?.count ?? 0) < marks.count { container.addSublayer(CALayer()) }
         for (mark, markLayer) in zip(marks, container.sublayers ?? []) {
-            markLayer.frame = mark.0.applying(CGAffineTransform(scaleX: scale, y: scale))
-            markLayer.backgroundColor = mark.1
+            markLayer.frame = mark.rect.applying(CGAffineTransform(scaleX: scale, y: scale))
+            markLayer.backgroundColor = mark.isOutline ? nil : mark.fill
+            markLayer.borderColor = mark.isOutline ? mark.fill : nil
+            markLayer.borderWidth = mark.isOutline ? 1.5 : 0
         }
     }
 
@@ -606,29 +782,109 @@ final class PageView: NSView {
         window?.makeFirstResponder(self)
         let start = textPosition(of: event)
         clearSelection()
+        dragged = false
         pressedLink = link(at: Position(page: start.page, point: start.point))
         selectionStart = start
         if event.clickCount >= 2 {
             pressedLink = nil
+            dragged = true
             requestSelection(to: start, by: event.clickCount == 2 ? .word : .line)
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
         pressedLink = nil
+        dragged = true
         autoscroll(with: event)
         requestSelection(to: textPosition(of: event), by: .character)
     }
 
     override func mouseUp(with event: NSEvent) {
-        if let link = pressedLink { follow(link.target) }
+        if let link = pressedLink {
+            follow(link.target)
+        } else if !dragged {
+            let place = textPosition(of: event)
+            selectedHighlight = highlight(at: place).map { (place.page, $0) }
+            redrawMarks()
+        } else if highlightMode {
+            // 마지막 드래그의 선택 결과가 아직 안 왔을 수 있다.
+            if selectionBusy { highlightWhenSelected = true } else { highlightSelection() }
+        }
         pressedLink = nil
+    }
+
+    // MARK: 형광펜
+
+    /// 파일에 있던 것과 새로 칠한 것을 합친, 지금 보이는 형광펜
+    func highlights(on page: Int) -> [(id: HighlightID, rects: [CGRect])] {
+        (savedHighlights[page] ?? []).filter { !edits.removed.contains($0.id) }.map { (.saved($0.id), $0.rects) }
+            + edits.added.filter { $0.page == page }.map { (.new($0.id), $0.rects) }
+    }
+
+    private func highlight(at place: TextPosition) -> HighlightID? {
+        highlights(on: place.page).last { $0.rects.contains { $0.contains(place.point) } }?.id
+    }
+
+    /// 고른 글자가 있으면 칠하고, 없으면 형광펜 모드를 켜거나 끈다.
+    @objc func highlight(_ sender: Any?) {
+        guard file.canAnnotate else { return NSSound.beep() }
+        if selection != nil { highlightSelection() } else { highlightMode.toggle() }
+    }
+
+    private func highlightSelection() {
+        guard file.canAnnotate, let selection = selection else { return }
+        var new = edits
+        for (page, rects) in selection.rects.sorted(by: { $0.key < $1.key }) where !rects.isEmpty {
+            new.added.append(NewHighlight(page: page, rects: rects, color: highlightColor))
+        }
+        clearSelection()
+        onEdit?(new, "형광펜")
+    }
+
+    @objc func deleteHighlight(_ sender: Any?) {
+        guard file.canAnnotate, let chosen = selectedHighlight else { return }
+        var new = edits
+        new.remove(chosen.id)
+        onEdit?(new, "형광펜 지우기")
+    }
+
+    @objc private func recolorHighlight(_ sender: NSMenuItem) {
+        guard file.canAnnotate, let chosen = selectedHighlight, let name = sender.representedObject as? String,
+              let color = HighlightColor(rawValue: name),
+              let rects = highlights(on: chosen.page).first(where: { $0.id == chosen.id })?.rects else { return }
+        var new = edits
+        new.remove(chosen.id)
+        new.added.append(NewHighlight(page: chosen.page, rects: rects, color: color))
+        onEdit?(new, "형광펜 색 바꾸기")
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu(), place = textPosition(of: event)
+        if let id = highlight(at: place), file.canAnnotate {
+            clearSelection()
+            selectedHighlight = (place.page, id)
+            redrawMarks()
+            for color in HighlightColor.allCases {
+                let item = menu.addItem(withTitle: color.title, action: #selector(recolorHighlight(_:)), keyEquivalent: "")
+                item.representedObject = color.rawValue
+                item.image = color.swatch
+                item.target = self
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "형광펜 지우기", action: #selector(deleteHighlight(_:)), keyEquivalent: "").target = self
+        } else if selection != nil {
+            menu.addItem(withTitle: "복사", action: #selector(copy(_:)), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "형광펜 칠하기", action: #selector(highlight(_:)), keyEquivalent: "").target = self
+        }
+        return menu.items.isEmpty ? nil : menu
     }
 
     private func clearSelection() {
         selectionID += 1
         nextSelection = nil
         selection = nil
+        selectedHighlight = nil
+        highlightWhenSelected = false
         redrawMarks()
     }
 
@@ -647,6 +903,9 @@ final class PageView: NSView {
             if let next = self.nextSelection {
                 self.nextSelection = nil
                 self.requestSelection(to: next, by: .character)
+            } else if self.highlightWhenSelected {
+                self.highlightWhenSelected = false
+                self.highlightSelection()
             }
         }
     }
@@ -674,10 +933,23 @@ extension PageView: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)): return selection != nil
-        case #selector(goBack(_:)): return !backStack.isEmpty
-        case #selector(goForward(_:)): return !forwardStack.isEmpty
-        case #selector(zoomToFitWidth(_:)): item.state = fitsWidth ? .on : .off; return true
+        case #selector(goBack(_:)): return canGoBack
+        case #selector(goForward(_:)): return canGoForward
+        case #selector(zoomToFitWidth(_:)): item.state = fit == .width ? .on : .off; return true
+        case #selector(zoomToFitPage(_:)): item.state = fit == .page ? .on : .off; return true
+        case #selector(highlight(_:)): item.state = highlightMode ? .on : .off; return file.canAnnotate
+        case #selector(deleteHighlight(_:)): return selectedHighlight != nil && file.canAnnotate
         default: return true
+        }
+    }
+}
+
+extension HighlightColor {
+    var swatch: NSImage {
+        NSImage(size: CGSize(width: 14, height: 14), flipped: false) { rect in
+            self.color.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
+            return true
         }
     }
 }

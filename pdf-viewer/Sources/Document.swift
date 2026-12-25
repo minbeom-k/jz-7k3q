@@ -1,11 +1,15 @@
 import AppKit
+import PDFKit
 
 @objc(PDFFileDocument)
 final class PDFFileDocument: NSDocument {
     private(set) var file: PDFFile!
+    private(set) var edits = Edits()
 
     override class var autosavesInPlace: Bool { false }
-    override var isDocumentEdited: Bool { false }
+    private var controller: ViewerWindowController? { windowControllers.first as? ViewerWindowController }
+
+    // MARK: 읽기
 
     override func read(from url: URL, ofType typeName: String) throws {
         do {
@@ -13,8 +17,7 @@ final class PDFFileDocument: NSDocument {
         } catch PDFFile.OpenError.needsPassword {
             file = try askPassword(for: url)
         } catch {
-            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError,
-                          userInfo: [NSLocalizedDescriptionKey: "‘\(url.lastPathComponent)’ 파일을 PDF로 읽을 수 없습니다."])
+            throw Self.error("‘\(url.lastPathComponent)’ 파일을 PDF로 읽을 수 없습니다.", code: NSFileReadCorruptFileError)
         }
     }
 
@@ -30,7 +33,78 @@ final class PDFFileDocument: NSDocument {
         }
     }
 
-    override func makeWindowControllers() { addWindowController(ViewerWindowController(file: file)) }
+    override func makeWindowControllers() {
+        let controller = ViewerWindowController(file: file)
+        controller.pageView.onEdit = { [weak self] in self?.setEdits($0, action: $1) }
+        addWindowController(controller)
+    }
+
+    /// 디스크의 파일을 다시 읽는다. 저장하지 않은 형광펜은 버린다.
+    func reload(from url: URL) {
+        guard let newFile = try? PDFFile(url: url, password: file.password) else { return }
+        file = newFile
+        edits = Edits()
+        undoManager?.removeAllActions()
+        updateChangeCount(.changeCleared)
+        fileModificationDate = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        controller?.replaceFile(with: newFile)
+    }
+
+    // MARK: 형광펜
+
+    func setEdits(_ newEdits: Edits, action: String) {
+        let old = edits
+        undoManager?.registerUndo(withTarget: self) { $0.setEdits(old, action: action) }
+        undoManager?.setActionName(action)
+        edits = newEdits
+        controller?.show(newEdits)
+    }
+
+    // MARK: 저장
+
+    /// NSDocument가 임시 파일에 먼저 쓰게 한 뒤 원본과 바꾼다. 여기서 실패하면 원본은 그대로다.
+    override func write(to url: URL, ofType typeName: String) throws {
+        if edits.isEmpty { return try FileManager.default.copyItem(at: file.url, to: url) }
+        guard file.canAnnotate, let document = file.makeDocument(with: edits), document.write(to: url),
+              let written = CGPDFDocument(url as CFURL), written.numberOfPages == file.pages.count else {
+            throw Self.error("형광펜을 저장하지 못했습니다. 원본은 바뀌지 않았습니다.", code: NSFileWriteUnknownError)
+        }
+    }
+
+    override func save(to url: URL, ofType typeName: String, for operation: NSDocument.SaveOperationType,
+                       completionHandler: @escaping (Error?) -> Void) {
+        super.save(to: url, ofType: typeName, for: operation) { [weak self] error in
+            if error == nil, operation == .saveOperation || operation == .saveAsOperation { self?.reload(from: url) }
+            completionHandler(error)
+        }
+    }
+
+    // MARK: 인쇄
+
+    override func printOperation(withSettings settings: [NSPrintInfo.AttributeKey: Any]) throws -> NSPrintOperation {
+        let info = printInfo.copy() as! NSPrintInfo
+        info.dictionary().addEntries(from: Dictionary(uniqueKeysWithValues: settings.map { ($0.key.rawValue, $0.value) }))
+        guard file.canPrint, let document = file.makeDocument(with: edits),
+              let operation = document.printOperation(for: info, scalingMode: .pageScaleDownToFit, autoRotate: true) else {
+            throw Self.error("이 파일은 인쇄할 수 없습니다.", code: NSFeatureUnsupportedError)
+        }
+        operation.jobTitle = displayName
+        operation.printPanel.options.formUnion([.showsCopies, .showsPageRange, .showsPaperSize, .showsOrientation,
+                                                .showsScaling, .showsPreview])
+        return operation
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(printDocument(_:)): return file.canPrint
+        case #selector(save(_:)): return isDocumentEdited
+        default: return super.validateUserInterfaceItem(item)
+        }
+    }
+
+    private static func error(_ message: String, code: Int) -> NSError {
+        NSError(domain: NSCocoaErrorDomain, code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
 }
 
 extension NSAlert {
@@ -45,359 +119,33 @@ extension NSAlert {
     }
 }
 
-/// 파일마다 마지막으로 보던 자리. 최근 300개만 남긴다.
-enum SavedPositions {
-    private static let key = "positions"
+/// 파일마다 마지막으로 보던 자리와 보기 방식. 최근 300개만 남긴다.
+struct ViewState {
+    var position: PageView.Position
+    var layout: PageLayout
+    var fit: Fit
+    var scale: CGFloat
 
-    static func load(_ url: URL) -> (position: PageView.Position, scale: CGFloat?)? {
+    private static let key = "views"
+
+    static func load(_ url: URL) -> ViewState? {
         guard let entry = (UserDefaults.standard.dictionary(forKey: key)?[url.path]) as? [String: Double],
-              let page = entry["page"], let x = entry["x"], let y = entry["y"] else { return nil }
-        return (.init(page: Int(page), point: CGPoint(x: x, y: y)), entry["scale"].map { CGFloat($0) })
+              let page = entry["page"], let x = entry["x"], let y = entry["y"], let scale = entry["scale"] else { return nil }
+        return ViewState(position: .init(page: Int(page), point: CGPoint(x: x, y: y)),
+                         layout: PageLayout(twoUp: entry["twoUp"] == 1, cover: entry["cover"] == 1,
+                                            continuous: entry["continuous"] != 0),
+                         fit: Fit(rawValue: Int(entry["fit"] ?? 1)) ?? .width, scale: CGFloat(scale))
     }
 
-    static func save(_ url: URL, position: PageView.Position, scale: CGFloat?) {
-        var all = (UserDefaults.standard.dictionary(forKey: key) as? [String: [String: Double]]) ?? [:]
-        var entry = ["page": Double(position.page), "x": Double(position.point.x), "y": Double(position.point.y),
-                     "time": Date().timeIntervalSince1970]
-        if let scale = scale { entry["scale"] = Double(scale) }
-        all[url.path] = entry
+    func save(_ url: URL) {
+        var all = (UserDefaults.standard.dictionary(forKey: Self.key) as? [String: [String: Double]]) ?? [:]
+        all[url.path] = ["page": Double(position.page), "x": Double(position.point.x), "y": Double(position.point.y),
+                         "twoUp": layout.twoUp ? 1 : 0, "cover": layout.cover ? 1 : 0,
+                         "continuous": layout.continuous ? 1 : 0, "fit": Double(fit.rawValue), "scale": Double(scale),
+                         "time": Date().timeIntervalSince1970]
         if all.count > 300, let oldest = all.min(by: { ($0.value["time"] ?? 0) < ($1.value["time"] ?? 0) }) {
             all[oldest.key] = nil
         }
-        UserDefaults.standard.set(all, forKey: key)
-    }
-}
-
-final class ViewerWindowController: NSWindowController, NSWindowDelegate {
-    private struct Stamp: Equatable { let modified: timespecPair, size: off_t, inode: ino_t }
-    fileprivate struct timespecPair: Equatable { let seconds: Int, nanoseconds: Int }
-
-    let pageView: PageView
-    private let scrollView = NSScrollView()
-    private let findBar = NSStackView()
-    private let findField = NSSearchField()
-    private let findCount = NSTextField(labelWithString: "")
-    private let splitView = NSSplitView()
-    private let outlineScroll = NSScrollView()
-    private let outlineView = NSOutlineView()
-    private var outline: [OutlineNode] = []
-
-    private var hits: [SearchHit] = []
-    private var currentHit: Int?
-    private var searchDelay: DispatchWorkItem?
-    private var marksAreStale = false
-
-    private var saveDelay: DispatchWorkItem?
-    private var suspendDelay: DispatchWorkItem?
-    private var watchTimer: Timer?
-    private var loadedStamp: Stamp?
-    private var seenStamp: Stamp?
-
-    init(file: PDFFile) {
-        pageView = PageView(file: file)
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 900, height: 1000),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
-        window.tabbingMode = .preferred
-        window.tabbingIdentifier = "viewer"
-        window.minSize = CGSize(width: 360, height: 300)
-        super.init(window: window)
-        window.delegate = self
-        buildContent(in: window)
-        if !window.setFrameUsingName("viewer") { window.center() }
-        window.setFrameAutosaveName("viewer")
-        shouldCascadeWindows = false
-
-        pageView.onChange = { [weak self] in self?.viewChanged() }
-        window.layoutIfNeeded()
-        if let saved = SavedPositions.load(file.url) {
-            pageView.restore(position: saved.position, scale: saved.scale)
-        } else {
-            pageView.goToPage(0)
-        }
-        window.makeFirstResponder(pageView)
-        viewChanged()
-
-        loadedStamp = stamp(of: file.url)
-        seenStamp = loadedStamp
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.checkFile() }
-        timer.tolerance = 0.5
-        RunLoop.main.add(timer, forMode: .common)
-        watchTimer = timer
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    private func buildContent(in window: NSWindow) {
-        scrollView.documentView = pageView
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.backgroundColor = .underPageBackgroundColor
-        scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
-
-        findField.placeholderString = "찾기"
-        findField.delegate = self
-        findField.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        findCount.textColor = .secondaryLabelColor
-        let previous = NSButton(title: "‹", target: self, action: #selector(findPrevious(_:)))
-        let next = NSButton(title: "›", target: self, action: #selector(findNext(_:)))
-        let done = NSButton(title: "닫기", target: self, action: #selector(closeFind(_:)))
-        for view in [findField, previous, next, findCount, NSView(), done] { findBar.addArrangedSubview(view) }
-        findBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        findBar.isHidden = true
-
-        let main = NSStackView(views: [findBar, scrollView])
-        main.orientation = .vertical
-        main.spacing = 0
-        for view in [findBar, scrollView] { view.widthAnchor.constraint(equalTo: main.widthAnchor).isActive = true }
-
-        let column = NSTableColumn(identifier: .init("title"))
-        outlineView.addTableColumn(column)
-        outlineView.outlineTableColumn = column
-        outlineView.headerView = nil
-        outlineView.dataSource = self
-        outlineView.delegate = self
-        outlineView.target = self
-        outlineView.action = #selector(outlineClicked)
-        outlineScroll.documentView = outlineView
-        outlineScroll.hasVerticalScroller = true
-        outlineScroll.isHidden = true
-        outlineScroll.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
-
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-        splitView.addArrangedSubview(outlineScroll)
-        splitView.addArrangedSubview(main)
-        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
-        window.contentView = splitView
-    }
-
-    // MARK: 상태
-
-    private func viewChanged() {
-        window?.subtitle = "\(pageView.currentPage + 1) / \(pageView.pageCount) · \(Int((pageView.scale * 100).rounded()))%"
-        saveDelay?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.savePosition() }
-        saveDelay = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
-    }
-
-    private func savePosition() {
-        SavedPositions.save(pageView.file.url, position: pageView.topPosition,
-                            scale: pageView.fitsWidth ? nil : pageView.scale)
-    }
-
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        suspendDelay?.cancel()
-        if window?.occlusionState.contains(.visible) == true { return pageView.resume() }
-        let work = DispatchWorkItem { [weak self] in self?.pageView.suspend() }
-        suspendDelay = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        savePosition()
-        saveDelay?.cancel()
-        suspendDelay?.cancel()
-        searchDelay?.cancel()
-        watchTimer?.invalidate()
-        pageView.file.text.cancelSearch()
-        pageView.suspend()
-    }
-
-    // MARK: 바뀐 파일 다시 읽기
-
-    private func stamp(of url: URL) -> Stamp? {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { return nil }
-        return Stamp(modified: .init(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec),
-                     size: info.st_size, inode: info.st_ino)
-    }
-
-    /// LaTeX가 쓰는 도중에 읽지 않도록, 두 번 이어서 같은 상태일 때만 다시 읽는다.
-    func checkFile() {
-        guard let url = (document as? NSDocument)?.fileURL, let now = stamp(of: url) else { return }
-        if url != pageView.file.url { return reload(from: url, stamp: now) }
-        defer { seenStamp = now }
-        if now != loadedStamp, now == seenStamp { reload(from: url, stamp: now) }
-    }
-
-    private func reload(from url: URL, stamp: Stamp) {
-        loadedStamp = stamp
-        guard let file = try? PDFFile(url: url, password: pageView.file.password) else { return }
-        pageView.replaceFile(with: file)
-        if !outlineScroll.isHidden { loadOutline() }
-        if !findBar.isHidden { startSearch(jumps: false) }
-    }
-
-    // MARK: 찾기
-
-    @objc func showFind(_ sender: Any?) {
-        findBar.isHidden = false
-        window?.makeFirstResponder(findField)
-        findField.selectText(nil)
-    }
-
-    @objc func closeFind(_ sender: Any?) {
-        searchDelay?.cancel()
-        pageView.file.text.cancelSearch()
-        findBar.isHidden = true
-        hits = []
-        currentHit = nil
-        pageView.setHits([], current: nil)
-        window?.makeFirstResponder(pageView)
-    }
-
-    private func startSearch(jumps: Bool) {
-        searchDelay?.cancel()
-        hits = []
-        currentHit = nil
-        let startPage = pageView.currentPage
-        let query = findField.stringValue
-        pageView.setHits([], current: nil)
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else {
-            pageView.file.text.cancelSearch()
-            findCount.stringValue = ""
-            return
-        }
-        pageView.file.text.search(query) { [weak self] found, finished in
-            guard let self = self else { return }
-            let firstNew = self.hits.count
-            self.hits += found
-            if self.currentHit == nil, jumps {
-                if let hit = found.first, hit.page >= startPage {
-                    self.showHit(firstNew)
-                } else if finished, !self.hits.isEmpty {
-                    self.showHit(0)
-                }
-            }
-            if !found.isEmpty || finished { self.refreshHits(searching: !finished) }
-        }
-    }
-
-    /// 결과가 수천 개여도 화면 표시는 0.1초에 한 번만 고친다.
-    private func refreshHits(searching: Bool) {
-        let place = currentHit.map { "\($0 + 1) / " } ?? ""
-        findCount.stringValue = hits.isEmpty && !searching ? "결과 없음" : "\(place)\(hits.count)\(searching ? "…" : "")"
-        guard !marksAreStale else { return }
-        marksAreStale = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self = self else { return }
-            self.marksAreStale = false
-            self.pageView.setHits(self.hits, current: self.currentHit)
-        }
-    }
-
-    private func showHit(_ index: Int) {
-        currentHit = index
-        pageView.reveal(hits[index])
-        refreshHits(searching: false)
-    }
-
-    @objc func findNext(_ sender: Any?) {
-        guard !hits.isEmpty else { return }
-        showHit(((currentHit ?? -1) + 1) % hits.count)
-    }
-
-    @objc func findPrevious(_ sender: Any?) {
-        guard !hits.isEmpty else { return }
-        showHit(((currentHit ?? 0) - 1 + hits.count) % hits.count)
-    }
-
-    // MARK: 메뉴 동작
-
-    @objc func toggleOutline(_ sender: Any?) {
-        outlineScroll.isHidden.toggle()
-        if outlineScroll.isHidden {
-            outline = []
-            outlineView.reloadData()
-        } else {
-            splitView.setPosition(240, ofDividerAt: 0)
-            loadOutline()
-        }
-    }
-
-    private func loadOutline() {
-        pageView.file.text.outline { [weak self] nodes in
-            guard let self = self, !self.outlineScroll.isHidden else { return }
-            self.outline = nodes.isEmpty ? [OutlineNode(title: "목차가 없는 파일입니다", target: nil, children: [])] : nodes
-            self.outlineView.reloadData()
-            if nodes.count == 1 { self.outlineView.expandItem(nodes[0]) }
-        }
-    }
-
-    @objc private func outlineClicked() {
-        guard let node = outlineView.item(atRow: outlineView.clickedRow) as? OutlineNode, let target = node.target else { return }
-        pageView.follow(target)
-    }
-
-    @objc func toggleInverted(_ sender: Any?) { pageView.inverted.toggle() }
-
-    @objc func askPage(_ sender: Any?) {
-        guard let window = window else { return }
-        let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 120, height: 24))
-        let alert = NSAlert.ask("이동할 쪽 (1–\(pageView.pageCount))", field: field, button: "이동")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self = self, response == .alertFirstButtonReturn, let page = Int(field.stringValue),
-                  (1...self.pageView.pageCount).contains(page) else { return }
-            self.pageView.jump(to: page - 1)
-        }
-    }
-
-    @objc func openInPreview(_ sender: Any?) {
-        guard let preview = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") else { return }
-        NSWorkspace.shared.open([pageView.file.url], withApplicationAt: preview,
-                                configuration: NSWorkspace.OpenConfiguration())
-    }
-}
-
-extension ViewerWindowController: NSMenuItemValidation {
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        switch item.action {
-        case #selector(findNext(_:)), #selector(findPrevious(_:)): return !hits.isEmpty
-        case #selector(toggleOutline(_:)): item.state = outlineScroll.isHidden ? .off : .on; return true
-        case #selector(toggleInverted(_:)): item.state = pageView.inverted ? .on : .off; return true
-        default: return true
-        }
-    }
-}
-
-extension ViewerWindowController: NSSearchFieldDelegate {
-    func controlTextDidChange(_ notification: Notification) {
-        searchDelay?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.startSearch(jumps: true) }
-        searchDelay = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        switch selector {
-        case #selector(NSResponder.insertNewline(_:)):
-            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { findPrevious(nil) } else { findNext(nil) }
-            return true
-        case #selector(NSResponder.cancelOperation(_:)):
-            closeFind(nil)
-            return true
-        default:
-            return false
-        }
-    }
-}
-
-extension ViewerWindowController: NSOutlineViewDataSource, NSOutlineViewDelegate {
-    private func children(of item: Any?) -> [OutlineNode] { (item as? OutlineNode)?.children ?? (item == nil ? outline : []) }
-
-    func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int { children(of: item).count }
-    func outlineView(_ view: NSOutlineView, child index: Int, ofItem item: Any?) -> Any { children(of: item)[index] }
-    func outlineView(_ view: NSOutlineView, isItemExpandable item: Any) -> Bool { !children(of: item).isEmpty }
-
-    func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
-        let identifier = NSUserInterfaceItemIdentifier("cell")
-        let label = view.makeView(withIdentifier: identifier, owner: nil) as? NSTextField ?? NSTextField(labelWithString: "")
-        label.identifier = identifier
-        label.lineBreakMode = .byTruncatingTail
-        label.stringValue = (item as? OutlineNode)?.title ?? ""
-        label.toolTip = label.stringValue
-        return label
+        UserDefaults.standard.set(all, forKey: Self.key)
     }
 }

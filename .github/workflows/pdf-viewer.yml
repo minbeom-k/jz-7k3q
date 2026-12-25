@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]
+        os: [macos-26, macos-15-intel]
     defaults:
       run:
         working-directory: pdf-viewer
@@ -22,3 +22,12 @@ jobs:
       - name: Memory
         if: always()
         run: for mode in slim keep pdfview; do ./build/tests bench $mode; done
+      - name: Screenshots
+        if: always()
+        run: |
+          mkdir -p /tmp/shots
+          ./build/tests show /tmp/shots
+          for f in /tmp/shots/*.png; do
+            sips -Z 1300 -s format jpeg -s formatOptions 55 "$f" --out "${f%.png}.jpg" >/dev/null
+            echo "SHOT $(basename "$f" .png) $(base64 -i "${f%.png}.jpg" | tr -d '\n')"
+          done

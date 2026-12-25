@@ -27,10 +27,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             parent.submenu = submenu
             return parent
         }
-        let page = #selector(ViewerWindowController.askPage(_:))
+        let highlightColors = NSMenuItem(title: "형광펜 색", action: nil, keyEquivalent: "")
+        highlightColors.submenu = ViewerWindowController.highlightColorMenu()
         let windowMenu = menu("윈도우", [
             item("최소화", #selector(NSWindow.performMiniaturize(_:)), "m"),
-            item("전체 화면", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+            item("확대/축소", #selector(NSWindow.performZoom(_:))),
         ])
         let bar = NSMenu()
         bar.items = [
@@ -45,32 +46,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menu("최근 사용 열기", [
                     item("메뉴 지우기", #selector(NSDocumentController.clearRecentDocuments(_:))),
                 ]),
-                item("Preview에서 열기", #selector(ViewerWindowController.openInPreview(_:)), "p", [.command, .shift]),
+                item("Preview에서 열기", #selector(ViewerWindowController.openInPreview(_:))),
                 .separator(),
                 item("닫기", #selector(NSWindow.performClose(_:)), "w"),
+                item("저장", #selector(NSDocument.save(_:)), "s"),
+                item("사본 저장…", #selector(NSDocument.saveTo(_:)), "s", [.command, .shift]),
+                .separator(),
+                item("페이지 설정…", #selector(NSDocument.runPageLayout(_:)), "p", [.command, .shift]),
+                item("인쇄…", #selector(NSDocument.printDocument(_:)), "p"),
             ]),
             menu("편집", [
+                item("실행 취소", Selector(("undo:")), "z"),
+                item("실행 복귀", Selector(("redo:")), "z", [.command, .shift]),
+                .separator(),
                 item("복사", #selector(PageView.copy(_:)), "c"),
                 item("붙여넣기", #selector(NSText.paste(_:)), "v"),
                 item("전체 선택", #selector(NSText.selectAll(_:)), "a"),
+                .separator(),
+                item("형광펜", #selector(PageView.highlight(_:)), "h", [.command, .control]),
+                highlightColors,
+                item("형광펜 지우기", #selector(PageView.deleteHighlight(_:))),
                 .separator(),
                 item("찾기…", #selector(ViewerWindowController.showFind(_:)), "f"),
                 item("다음 찾기", #selector(ViewerWindowController.findNext(_:)), "g"),
                 item("이전 찾기", #selector(ViewerWindowController.findPrevious(_:)), "g", [.command, .shift]),
             ]),
             menu("보기", [
+                item("한 쪽", #selector(ViewerWindowController.useSinglePage(_:)), "1"),
+                item("두 쪽", #selector(ViewerWindowController.useTwoPages(_:)), "2"),
+                item("첫 쪽을 표지로", #selector(ViewerWindowController.toggleCover(_:))),
+                item("연속 스크롤", #selector(ViewerWindowController.toggleContinuous(_:)), "3"),
+                .separator(),
                 item("확대", #selector(PageView.zoomIn(_:)), "="),
                 item("축소", #selector(PageView.zoomOut(_:)), "-"),
                 item("실제 크기", #selector(PageView.zoomToActualSize(_:)), "0"),
                 item("너비에 맞추기", #selector(PageView.zoomToFitWidth(_:)), "9"),
+                item("쪽 전체 보기", #selector(PageView.zoomToFitPage(_:)), "8"),
                 .separator(),
-                item("목차", #selector(ViewerWindowController.toggleOutline(_:)), "t", [.command, .option]),
                 item("색 뒤집기", #selector(ViewerWindowController.toggleInverted(_:)), "i", [.command, .shift]),
+                .separator(),
+                item("사이드바 가리기", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]),
+                item("쪽 미리보기", #selector(ViewerWindowController.showPagesSidebar(_:)), "1", [.command, .option]),
+                item("목차", #selector(ViewerWindowController.showOutlineSidebar(_:)), "2", [.command, .option]),
+                .separator(),
+                item("도구 막대 가리기/보기", #selector(NSWindow.toggleToolbarShown(_:)), "t", [.command, .option]),
+                item("도구 막대 사용자화…", #selector(NSWindow.runToolbarCustomizationPalette(_:))),
+                item("전체 화면", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             ]),
             menu("이동", [
                 item("뒤로", #selector(PageView.goBack(_:)), "["),
                 item("앞으로", #selector(PageView.goForward(_:)), "]"),
-                item("쪽으로 이동…", page, "g", [.command, .option]),
+                .separator(),
+                item("이전 쪽", #selector(PageView.goToPreviousPage(_:))),
+                item("다음 쪽", #selector(PageView.goToNextPage(_:))),
+                item("쪽으로 이동…", #selector(ViewerWindowController.askPage(_:)), "g", [.command, .option]),
             ]),
             windowMenu,
         ]

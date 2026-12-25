@@ -151,6 +151,72 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "bench" {
     exit(0)
 }
 
+// MARK: 화면 찍기
+
+if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "show" {
+    let output = CommandLine.arguments[2]
+    let base = makePDF("sample.pdf", pages: 24) { index, context in
+        text("\(index + 1). Maximal operators", at: CGPoint(x: 72, y: 690), size: 22)
+        for line in 0..<34 {
+            text("Let f be a Schwartz function on the plane. Then the maximal operator is bounded on L^p for p > 2.",
+                 at: CGPoint(x: 72, y: 650 - CGFloat(line) * 17), size: 10.5)
+        }
+        context.setFillColor(CGColor(red: 0.3, green: 0.5, blue: 0.8, alpha: 1))
+        if index % 3 == 1 { context.fill(CGRect(x: 180, y: 250, width: 250, height: 150)) }
+    }
+    let source = PDFDocument(url: base)!, root = PDFOutline()
+    for index in 0..<24 {
+        let item = PDFOutline()
+        item.label = "\(index + 1). Maximal operators"
+        item.destination = PDFDestination(page: source.page(at: index)!, at: CGPoint(x: 0, y: 792))
+        root.insertChild(item, at: index)
+    }
+    source.outlineRoot = root
+    let url = folder.appendingPathComponent("harmonic-analysis.pdf")
+    source.write(to: url)
+    NSApplication.shared.setActivationPolicy(.regular)
+    NSApplication.shared.finishLaunching()
+    let document = PDFFileDocument()
+    try! document.read(from: url, ofType: "com.adobe.pdf")
+    document.fileURL = url
+    document.makeWindowControllers()
+    let controller = document.windowControllers[0] as! ViewerWindowController, view = controller.pageView
+    controller.window!.setFrame(CGRect(x: 60, y: 90, width: 1200, height: 800), display: true)
+    controller.showWindow(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    func shoot(_ name: String) {
+        spin(1.5) { false }
+        spin { view.isIdle }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        task.arguments = ["-x", "\(output)/\(name).png"]
+        try! task.run()
+        spin { !task.isRunning }
+    }
+    controller.showPagesSidebar(nil)
+    var edits = Edits()
+    for (line, color) in HighlightColor.allCases.enumerated() {
+        edits.added.append(NewHighlight(page: 0, rects: [CGRect(x: 72, y: 131 + 17 * CGFloat(line), width: 240, height: 13)], color: color))
+    }
+    view.onEdit?(edits, "형광펜")
+    shoot("1-highlight")
+    controller.useTwoPages(nil)
+    controller.showOutlineSidebar(nil)
+    view.goToPage(6)
+    shoot("2-two-pages")
+    controller.useSinglePage(nil)
+    controller.showFind(nil)
+    spin(0.5) { false }
+    if let editor = controller.window!.firstResponder as? NSTextView { editor.insertText("Schwartz", replacementRange: NSRange(location: 0, length: 0)) }
+    shoot("3-find")
+    controller.closeFind(nil)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    controller.window!.setFrame(CGRect(x: 60, y: 90, width: 520, height: 700), display: true)
+    shoot("4-narrow-dark")
+    try? FileManager.default.removeItem(at: folder)
+    exit(0)
+}
+
 // MARK: 그리기
 
 // 자르기 상자가 (50, 100)에서 시작하고 회전한 쪽에서도 빨간 사각형이 계산한 자리에 있어야 한다.
@@ -241,7 +307,7 @@ do {
     check(search("absent").isEmpty, "no false hits")
 
     var links: [Link]?
-    file.text.links(on: 0) { links = $0 }
+    file.text.items(on: 0) { found, _ in links = found }
     spin { links != nil }
     let targets = (links ?? []).map(\.target.kind)
     check(targets.contains { if case .page(41, let p) = $0 { return abs(p.y - 480) < 2 }; return false }, "internal link")
@@ -276,7 +342,7 @@ do {
     let view = PageView(file: try! PDFFile(url: paper))
     let (window, scroll) = makeWindow(view)
     check(spin { view.isIdle && view.tileBytes > 0 }, "first tiles arrive")
-    check(view.fitsWidth && abs(view.scale - (scroll.contentView.bounds.width - 20) / 612) < 0.001, "fits width")
+    check(view.fit == .width && abs(view.scale - (scroll.contentView.bounds.width - 20) / 612) < 0.001, "fits width")
 
     // 위아래가 뒤집히지 않았는지 실제 레이어로 확인한다: 빨간 상자는 1쪽 위쪽에 있다.
     window.displayIfNeeded()
@@ -293,6 +359,28 @@ do {
     let shot = context.makeImage()!
     let x = Int(350 * view.scale), y = Int(CGFloat(792 - 620) * view.scale)
     print("     layer pixel at \(x),\(y): \(pixel(shot, x, y)), geometryFlipped \(view.layer!.isGeometryFlipped)")
+
+    // 보기 방식
+    view.setLayout(PageLayout(twoUp: true, cover: false, continuous: true))
+    check(spin { view.isIdle }, "two pages settle")
+    check(view.frame(of: 0).minY == view.frame(of: 1).minY && view.frame(of: 0).maxX < view.frame(of: 1).minX,
+          "two pages sit side by side")
+    check(view.currentPages == 0...1, "both pages are current")
+    check(view.frame(of: 0).minX >= 9 && view.frame(of: 1).maxX <= view.bounds.width - 9, "two pages fit the width")
+    view.goToPage(30)
+    view.setLayout(PageLayout(twoUp: true, cover: true, continuous: true))
+    check(view.currentPages == 29...30, "cover shifts the pairs (\(view.currentPages))")
+    check(view.frame(of: 0).minX > view.bounds.midX - 1, "cover sits on the right")
+    view.setLayout(PageLayout(twoUp: false, cover: true, continuous: false))
+    check(view.currentPages == 29...29 && view.bounds.height < 1500, "one page at a time (\(view.currentPages), \(view.bounds.height))")
+    view.goToNextPage(nil)
+    check(view.currentPage == 30, "next page")
+    view.zoomToFitPage(nil)
+    check(spin { view.isIdle && view.tileBytes > 0 }, "fit page settles")
+    check(view.bounds.height <= view.viewport.height + 1 && view.currentPage == 30, "a whole page fits")
+    view.setLayout(PageLayout())
+    check(view.currentPage == 30, "back to scrolling keeps the page (\(view.currentPage))")
+    view.goToPage(0)
 
     view.zoom(to: 3)
     check(spin { view.isIdle }, "zoom settles")
@@ -312,6 +400,124 @@ do {
     view.resume()
     check(spin { view.isIdle && view.tileBytes > 0 }, "tiles return")
     window.close()
+}
+
+// MARK: 형광펜, 저장, 인쇄
+
+func isYellow(_ p: (Int, Int, Int)) -> Bool { p.0 > 220 && p.1 > 180 && p.2 < 160 }
+
+do {  // 회전하고 자른 쪽에서도 제자리에 칠한다
+    let file = try! PDFFile(url: folder.appendingPathComponent("rotated90.pdf"))
+    file.renderer.setEdits(Edits(added: [NewHighlight(page: 0, rects: [CGRect(x: 100, y: 200, width: 60, height: 20)], color: .yellow)]))
+    let image = render(file, page: 0, scale: 1, pixels: CGRect(x: 0, y: 0, width: 400, height: 300))!
+    check(isYellow(pixel(image, 130, 210)) && isWhite(pixel(image, 130, 235)) && isWhite(pixel(image, 80, 210)), "highlight on a rotated page")
+}
+
+do {
+    let url = folder.appendingPathComponent("marked.pdf")
+    try! FileManager.default.copyItem(at: paper, to: url)
+    let document = PDFFileDocument()
+    try! document.read(from: url, ofType: "com.adobe.pdf")
+    document.fileURL = url
+    document.fileType = "com.adobe.pdf"
+    document.fileModificationDate = try! FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    document.makeWindowControllers()
+    let controller = document.windowControllers[0] as! ViewerWindowController, view = controller.pageView
+    controller.showWindow(nil)
+    spin { view.isIdle && view.tileBytes > 0 }
+
+    for name in ViewerWindowController.symbols {
+        check(NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil, "symbol \(name)")
+    }
+    let inset = view.enclosingScrollView!.contentView.contentInsets.top
+    check(inset > 20, "the document extends under the toolbar (\(inset))")
+    check(abs(view.viewport.minY) < 1, "the first page starts below the toolbar (\(view.viewport.minY))")
+    check(view.currentPage == 0, "first page is current")
+
+    var selection: TextSelection?
+    let word = TextPosition(page: 0, point: CGPoint(x: 80, y: 792 - 703))
+    document.file.text.select(from: word, to: word, by: .word) { selection = $0 }
+    spin { selection != nil }
+    let rect = selection!.rects[0]![0]
+    func look() -> [(Int, Int, Int)] {
+        let image = render(document.file, page: 0, scale: 4, pixels: CGRect(x: rect.minX * 4, y: rect.minY * 4, width: rect.width * 4, height: rect.height * 4))!
+        return stride(from: 2, to: image.width - 2, by: 1).map { pixel(image, $0, image.height / 2) }
+    }
+    func isMarked() -> Bool { look().filter(isYellow).count > 20 }
+    check(!isMarked(), "no highlight at first")
+
+    var edits = Edits()
+    edits.added = [NewHighlight(page: 0, rects: [rect], color: .yellow)]
+    view.onEdit?(edits, "형광펜")
+    spin(0.3) { false }
+    check(isMarked(), "highlight appears before saving")
+    check(look().contains { $0.0 < 90 && $0.1 < 90 }, "text stays dark under the highlight")
+    check(document.isDocumentEdited, "document is marked as edited")
+    check(view.highlights(on: 0).count == 1, "highlight can be found")
+    document.undoManager!.undo()
+    spin(0.3) { false }
+    check(!isMarked() && !document.isDocumentEdited, "undo")
+    document.undoManager!.redo()
+    spin(0.3) { false }
+    check(isMarked(), "redo")
+
+    // 저장하기 전의 형광펜도 인쇄된다
+    let printed = folder.appendingPathComponent("printed.pdf")
+    do {
+        let operation = try document.printOperation(withSettings: [.jobDisposition: NSPrintInfo.JobDisposition.save, .jobSavingURL: printed])
+        operation.showsPrintPanel = false
+        operation.showsProgressPanel = false
+        check(operation.run(), "print runs")
+        let result = try PDFFile(url: printed)
+        check(result.pages.count == 60, "all pages are printed (\(result.pages.count))")
+        let page = render(result, page: 0, scale: 1, pixels: CGRect(origin: .zero, size: result.pages[0].size))!
+        var yellow = 0
+        for y in 0..<page.height { for x in 0..<page.width where isYellow(pixel(page, x, y)) { yellow += 1 } }
+        check(yellow > 100, "the highlight is printed (\(yellow) pixels)")
+    } catch { check(false, "print: \(error)") }
+
+    func save(_ name: String) {
+        var result: Error??
+        document.save(to: url, ofType: "com.adobe.pdf", for: .saveOperation) { result = .some($0) }
+        spin { result != nil }
+        if case .some(.some(let error)) = result { print("     \(error)") }
+        if case .some(.none) = result { check(true, name) } else { check(false, name) }
+        spin(1) { false }
+    }
+    func savedMarks() -> [PDFAnnotation] { PDFDocument(url: url)!.page(at: 0)!.annotations.filter { $0.type == "Highlight" } }
+
+    save("save")
+    check(savedMarks().count == 1, "the file holds the highlight")
+    check(!document.isDocumentEdited && document.edits.isEmpty, "clean after saving")
+    let reopened = PDFDocument(url: url)!
+    check(reopened.pageCount == 60 && reopened.outlineRoot?.child(at: 0)?.label == "1 Introduction", "pages and outline survive saving")
+    check(reopened.page(at: 41)!.string!.contains("Unique needle"), "text survives saving")
+    var links: [Link]?, saved: [SavedHighlight] = []
+    document.file.text.items(on: 0) { links = $0; saved = $1 }
+    spin { links != nil }
+    check(links?.contains { if case .page(41, _) = $0.target.kind { return true }; return false } == true, "links survive saving")
+    check(saved.count == 1 && abs(saved[0].rects[0].midX - rect.midX) < 2 && abs(saved[0].rects[0].midY - rect.midY) < 2, "saved highlight is in place")
+    spin { view.isIdle }
+    check(view.highlights(on: 0).count == 1, "saved highlight can be found")
+
+    var removal = Edits()
+    removal.remove(.saved(saved[0].id))
+    view.onEdit?(removal, "형광펜 지우기")
+    spin(0.3) { false }
+    check(!isMarked() && view.highlights(on: 0).isEmpty, "saved highlight can be removed")
+    save("save again")
+    check(savedMarks().isEmpty, "the file no longer holds it")
+
+    // 다른 앱(LaTeX)이 파일을 바꾸면 저절로 새로 읽는다
+    let other = makePDF("other.pdf", pages: 7) { index, _ in text("New \(index)", at: CGPoint(x: 72, y: 700)) }
+    try! Data(contentsOf: other).write(to: url)
+    check(spin(8) { view.pageCount == 7 }, "a changed file reloads by itself")
+
+    controller.showFind(nil)
+    spin(0.3) { false }
+    let sentToView = NSApp.target(forAction: #selector(PageView.zoomIn(_:)), to: nil, from: nil) as AnyObject?
+    print("     zoom target while searching: \(String(describing: sentToView.map { type(of: $0) }))")
+    document.close()
 }
 
 // 메모리: 무거운 쪽 200장을 지나가도 조각과 전체 사용량이 늘지 않아야 한다.
@@ -351,7 +557,9 @@ do {
         fileReference = controller.pageView.file
         controller.showWindow(nil)
         spin { controller.pageView.isIdle }
-        controller.toggleOutline(nil)
+        controller.showOutlineSidebar(nil)
+        spin(0.5) { false }
+        controller.showPagesSidebar(nil)
         controller.showFind(nil)
         spin(0.5) { false }
         controller.closeFind(nil)

@@ -126,19 +126,38 @@ final class TextEngine {
 
     // MARK: 링크와 목차
 
-    func links(on index: Int, completion: @escaping ([Link]) -> Void) {
+    /// 한 쪽의 링크와, 파일에 저장된 형광펜
+    func items(on index: Int, completion: @escaping ([Link], [SavedHighlight]) -> Void) {
         queue.async {
-            let links: [Link] = autoreleasepool {
+            let (links, highlights): ([Link], [SavedHighlight]) = autoreleasepool {
                 guard let document = self.source.document(touching: [index]),
-                      let page = document.page(at: index) else { return [] }
-                return page.annotations.compactMap { annotation in
+                      let page = document.page(at: index) else { return ([], []) }
+                let annotations = page.annotations
+                let toDisplay = self.pages[index].toDisplay
+                let highlights = annotations.enumerated().filter { $0.element.type == "Highlight" }.map { order, annotation in
+                    SavedHighlight(id: .init(page: index, index: order),
+                                   rects: Self.boxes(of: annotation).map { $0.applying(toDisplay) })
+                }
+                let links: [Link] = annotations.compactMap { annotation in
                     guard annotation.type == "Link",
                           let target = self.target(destination: annotation.destination, action: annotation.action,
                                                    url: annotation.url, in: document) else { return nil }
-                    return Link(rect: annotation.bounds.applying(self.pages[index].toDisplay), target: target)
+                    return Link(rect: annotation.bounds.applying(toDisplay), target: target)
                 }
+                return (links, highlights)
             }
-            DispatchQueue.main.async { completion(links) }
+            DispatchQueue.main.async { completion(links, highlights) }
+        }
+    }
+
+    private static func boxes(of annotation: PDFAnnotation) -> [CGRect] {
+        let points = (annotation.quadrilateralPoints ?? []).map(\.pointValue)
+        guard points.count >= 4 else { return [annotation.bounds] }
+        return stride(from: 0, to: points.count - 3, by: 4).map { start in
+            let corners = points[start..<start + 4]
+            let x = corners.map(\.x), y = corners.map(\.y)
+            return CGRect(x: x.min()! + annotation.bounds.minX, y: y.min()! + annotation.bounds.minY,
+                          width: x.max()! - x.min()!, height: y.max()! - y.min()!)
         }
     }
 

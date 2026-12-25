@@ -37,6 +37,8 @@ final class RecyclingDocument {
     private let limit: Int
     private var document: PDFDocument?
     private var touched = Set<Int>()
+    /// 새로 연 문서마다 한 번 부른다.
+    var prepare: ((PDFDocument) -> Void)?
 
     init(url: URL, password: String?, limit: Int) {
         self.url = url
@@ -57,6 +59,7 @@ final class RecyclingDocument {
         if fresh.isLocked { _ = fresh.unlock(withPassword: password ?? "") }
         guard !fresh.isLocked, fresh.pageCount > 0 else { return }
         if let old = document, old.pageCount != fresh.pageCount { return }
+        prepare?(fresh)
         document = fresh
     }
 
@@ -70,6 +73,9 @@ final class PDFFile {
     let url: URL
     let password: String?
     let pages: [PageGeometry]
+    /// PDFKit이 다시 쓰면 암호가 풀릴 수 있으므로, 암호를 건 파일에는 형광펜을 칠하지 않는다.
+    let canAnnotate: Bool
+    let canPrint: Bool
     let renderer: PageRenderer
     let text: TextEngine
 
@@ -90,10 +96,21 @@ final class PDFFile {
                 return PageGeometry(box: box, rotation: Int(page.rotationAngle))
             }
         }
+        canAnnotate = !document.isEncrypted
+        canPrint = document.allowsPrinting
         self.url = url
         self.password = password
         renderer = PageRenderer(url: url, password: password, pages: pages)
         text = TextEngine(url: url, password: password, pages: pages)
+    }
+
+    /// 저장과 인쇄에 쓰는 문서. 저장하지 않은 형광펜까지 넣는다.
+    func makeDocument(with edits: Edits) -> PDFDocument? {
+        guard let document = PDFDocument(url: url) else { return nil }
+        if document.isLocked { _ = document.unlock(withPassword: password ?? "") }
+        guard !document.isLocked, document.pageCount > 0 else { return nil }
+        edits.apply(to: document, pages: pages)
+        return document
     }
 }
 
@@ -114,6 +131,15 @@ final class PageRenderer {
         queue.async {
             let image = autoreleasepool { self.draw(page: page, scale: scale, pixels: pixels, inverted: inverted) }
             DispatchQueue.main.async { completion(image) }
+        }
+    }
+
+    func setEdits(_ edits: Edits) {
+        queue.async {
+            autoreleasepool {
+                self.source.prepare = { [pages = self.pages] in edits.apply(to: $0, pages: pages) }
+                self.source.recycle()
+            }
         }
     }
 
