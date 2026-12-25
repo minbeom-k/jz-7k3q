@@ -21,4 +21,4 @@ jobs:
       - run: ./test.sh
       - name: Memory
         if: always()
-        run: for mode in slim slim2x pdfview; do ./build/tests bench $mode; done
+        run: for mode in folio folio2x pdfview; do ./build/tests bench $mode; done

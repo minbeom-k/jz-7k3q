@@ -1,4 +1,4 @@
-# SlimPDF
+# Folio
 
 혼자 쓰려고 만든 가벼운 macOS PDF 뷰어입니다. 외부 라이브러리를 쓰지 않습니다.
 
@@ -8,10 +8,10 @@ macOS 12 이상과 Xcode Command Line Tools가 필요합니다.
 
 ```sh
 xcode-select --install   # 이미 깔았다면 건너뛰세요
-./build.sh install       # ~/Applications/SlimPDF.app
+./build.sh install       # ~/Applications/Folio.app
 ```
 
-기본 앱으로 쓰려면 Finder에서 PDF를 고르고 ⌘I를 누른 뒤, "다음으로 열기"에서 SlimPDF를 고르고 "모두 변경"을 누르세요.
+기본 앱으로 쓰려면 Finder에서 PDF를 고르고 ⌘I를 누른 뒤, "다음으로 열기"에서 Folio를 고르고 "모두 변경"을 누르세요.
 
 ## 기능
 
@@ -67,8 +67,8 @@ Apple의 [Human Interface Guidelines](https://developer.apple.com/design/human-i
 
 | | macOS 15 (Intel) | macOS 26 (Apple Silicon) |
 |---|---|---|
-| SlimPDF, 1배율 | 39MB | 123MB |
-| SlimPDF, 2배율 | 84MB | 332MB |
+| Folio, 1배율 | 39MB | 123MB |
+| Folio, 2배율 | 84MB | 332MB |
 | Apple `PDFView`, 1배율 | 1,668MB | 2,177MB |
 
 `PDFView` 값은 잴 때마다 1,100~2,200MB 사이에서 달라졌습니다.
@@ -77,6 +77,6 @@ Apple의 [Human Interface Guidelines](https://developer.apple.com/design/human-i
 
 ```sh
 ./test.sh                # 전체 시험
-./test.sh bench slim     # SlimPDF 화면으로 200쪽을 넘기며 메모리를 잰다 (slim2x는 Retina 크기)
+./test.sh bench folio     # Folio 화면으로 200쪽을 넘기며 메모리를 잰다 (folio2x는 Retina 크기)
 ./test.sh bench pdfview  # 같은 파일을 Apple의 PDFView로 잰다
 ```

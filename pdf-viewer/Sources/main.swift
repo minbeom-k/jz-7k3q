@@ -35,11 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         let bar = NSMenu()
         bar.items = [
-            menu("SlimPDF", [
-                item("SlimPDF에 관하여", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+            menu("Folio", [
+                item("Folio에 관하여", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
                 .separator(),
-                item("SlimPDF 가리기", #selector(NSApplication.hide(_:)), "h"),
-                item("SlimPDF 종료", #selector(NSApplication.terminate(_:)), "q"),
+                item("Folio 가리기", #selector(NSApplication.hide(_:)), "h"),
+                item("Folio 종료", #selector(NSApplication.terminate(_:)), "q"),
             ]),
             menu("파일", [
                 item("열기…", #selector(NSDocumentController.openDocument(_:)), "o"),

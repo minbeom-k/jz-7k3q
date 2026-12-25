@@ -2,7 +2,7 @@ import AppKit
 import PDFKit
 
 // 실행: ./test.sh            전체 확인
-//       ./test.sh bench 이름  한 방식만 돌려 메모리를 잰다 (slim, keep, pdfview)
+//       ./test.sh bench 이름  한 방식만 돌려 메모리를 잰다 (folio, keep, pdfview)
 
 setvbuf(stdout, nil, _IONBF, 0)
 var failures = 0
@@ -11,7 +11,7 @@ func check(_ condition: Bool, _ name: String) {
     if !condition { failures += 1 }
 }
 
-let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("slimpdf-tests-\(getpid())")
+let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("folio-tests-\(getpid())")
 try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
 @discardableResult
@@ -107,7 +107,7 @@ func makeWindow(_ content: NSView) -> (NSWindow, NSScrollView) {
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "bench" {
     let mode = CommandLine.arguments[2], count = 200
     let url = makeHeavyPDF(pages: count)
-    if mode == "slim2x" { PageView.forcedBacking = 2 }
+    if mode == "folio2x" { PageView.forcedBacking = 2 }
     let start = footprintMB()
     var peak = start
     if mode == "pdfview" {
