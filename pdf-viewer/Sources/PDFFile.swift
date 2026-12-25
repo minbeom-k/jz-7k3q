@@ -1,5 +1,7 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
+import IOSurface
 import PDFKit
 
 /// 화면 좌표 = 왼쪽 위가 원점이고 /Rotate를 적용한, 배율 1의 쪽 좌표.
@@ -119,6 +121,7 @@ final class PageRenderer {
     private let source: RecyclingDocument
     private let pages: [PageGeometry]
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
     init(url: URL, password: String?, pages: [PageGeometry], recycleLimit: Int = 24) {
         source = RecyclingDocument(url: url, password: password, limit: recycleLimit)
@@ -129,8 +132,39 @@ final class PageRenderer {
     func render(page: Int, scale: CGFloat, pixels: CGRect, inverted: Bool,
                 completion: @escaping (CGImage?) -> Void) {
         queue.async {
-            let image = autoreleasepool { self.draw(page: page, scale: scale, pixels: pixels, inverted: inverted) }
+            let image: CGImage? = autoreleasepool {
+                guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+                                              bitsPerComponent: 8, bytesPerRow: 0, space: Self.colorSpace,
+                                              bitmapInfo: Self.bitmapInfo),
+                      self.draw(page: page, scale: scale, pixels: pixels, inverted: inverted, in: context) else { return nil }
+                return context.makeImage()
+            }
             DispatchQueue.main.async { completion(image) }
+        }
+    }
+
+    /// 화면 조각용. CGImage를 레이어에 넣으면 Core Animation이 사본을 따로 쥐고 있으므로,
+    /// 화면이 그대로 쓰는 메모리에 바로 그린다.
+    func renderSurface(page: Int, scale: CGFloat, pixels: CGRect, inverted: Bool,
+                       completion: @escaping (IOSurface?) -> Void) {
+        queue.async {
+            let surface: IOSurface? = autoreleasepool {
+                guard let surface = IOSurface(properties: [.width: Int(pixels.width), .height: Int(pixels.height),
+                                                           .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32BGRA])
+                else { return nil }
+                if let space = Self.colorSpace.copyPropertyList() {
+                    IOSurfaceSetValue(surface, kIOSurfaceColorSpace, space)
+                }
+                surface.lock(options: [], seed: nil)
+                defer { surface.unlock(options: [], seed: nil) }
+                let context = CGContext(data: surface.baseAddress, width: surface.width, height: surface.height,
+                                        bitsPerComponent: 8, bytesPerRow: surface.bytesPerRow, space: Self.colorSpace,
+                                        bitmapInfo: Self.bitmapInfo)
+                guard let context = context,
+                      self.draw(page: page, scale: scale, pixels: pixels, inverted: inverted, in: context) else { return nil }
+                return surface
+            }
+            DispatchQueue.main.async { completion(surface) }
         }
     }
 
@@ -147,12 +181,9 @@ final class PageRenderer {
         queue.async { autoreleasepool { if self.source.hasUnusedCaches { self.source.recycle() } } }
     }
 
-    private func draw(page index: Int, scale: CGFloat, pixels: CGRect, inverted: Bool) -> CGImage? {
-        let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let page = source.document(touching: [index])?.page(at: index),
-              let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: Self.colorSpace,
-                                      bitmapInfo: bitmapInfo) else { return nil }
+    private func draw(page index: Int, scale: CGFloat, pixels: CGRect, inverted: Bool,
+                      in context: CGContext) -> Bool {
+        guard let page = source.document(touching: [index])?.page(at: index) else { return false }
         let whole = CGRect(origin: .zero, size: pixels.size)
         let size = pages[index].size
         context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
@@ -172,6 +203,6 @@ final class PageRenderer {
             context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
             context.fill(whole)
         }
-        return context.makeImage()
+        return true
     }
 }

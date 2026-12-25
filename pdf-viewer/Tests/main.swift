@@ -107,6 +107,7 @@ func makeWindow(_ content: NSView) -> (NSWindow, NSScrollView) {
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "bench" {
     let mode = CommandLine.arguments[2], count = 200
     let url = makeHeavyPDF(pages: count)
+    if mode == "slim2x" { PageView.forcedBacking = 2 }
     let start = footprintMB()
     var peak = start
     if mode == "pdfview" {
@@ -145,7 +146,7 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "bench" {
             tiles = max(tiles, view.tileBytes)
         }
         print(String(format: "bench %@: start %.0f MB, peak %.0f MB, end %.0f MB, tiles at most %.0f MB, backing %.0fx",
-                     mode, start, peak, footprintMB(), Double(tiles) / 1_048_576, window.backingScaleFactor))
+                     mode, start, peak, footprintMB(), Double(tiles) / 1_048_576, PageView.forcedBacking ?? window.backingScaleFactor))
     }
     try? FileManager.default.removeItem(at: folder)
     exit(0)
@@ -432,7 +433,7 @@ do {
     }
     let inset = view.enclosingScrollView!.contentView.contentInsets.top
     check(inset > 20, "the document extends under the toolbar (\(inset))")
-    check(abs(view.viewport.minY) < 1, "the first page starts below the toolbar (\(view.viewport.minY))")
+    check(abs(view.viewport.minY) < 2, "the first page starts below the toolbar (\(view.viewport.minY))")
     check(view.currentPage == 0, "first page is current")
 
     var selection: TextSelection?

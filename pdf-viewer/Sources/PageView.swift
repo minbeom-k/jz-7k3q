@@ -1,4 +1,5 @@
 import AppKit
+import IOSurface
 
 struct PageLayout: Equatable {
     var twoUp = false
@@ -113,7 +114,8 @@ final class PageView: NSView {
     override func updateLayer() {}
 
     private var clip: NSClipView? { enclosingScrollView?.contentView }
-    private var backing: CGFloat { window?.backingScaleFactor ?? 2 }
+    static var forcedBacking: CGFloat?  // Retina가 아닌 기계에서 Retina 메모리를 재는 시험용
+    private var backing: CGFloat { Self.forcedBacking ?? window?.backingScaleFactor ?? 2 }
 
     // MARK: 배치
 
@@ -578,11 +580,11 @@ final class PageView: NSView {
         switch jobs.removeFirst() {
         case .tile(let key):
             let pixels = pixelRect(of: key), pixelScale = scale * backing
-            file.renderer.render(page: key.page, scale: pixelScale, pixels: pixels, inverted: inverted) { [weak self] image in
+            file.renderer.renderSurface(page: key.page, scale: pixelScale, pixels: pixels, inverted: inverted) { [weak self] surface in
                 guard let self = self else { return }
                 self.rendering = false
                 if self.drawEpoch == requestEpoch, key.generation == self.generation {
-                    self.install(image, for: key, unitRect: pixels.applying(CGAffineTransform(scaleX: 1 / pixelScale, y: 1 / pixelScale)))
+                    self.install(surface, for: key, unitRect: pixels.applying(CGAffineTransform(scaleX: 1 / pixelScale, y: 1 / pixelScale)))
                 }
                 self.renderNext()
             }
@@ -600,14 +602,15 @@ final class PageView: NSView {
         }
     }
 
-    private func install(_ image: CGImage?, for key: TileKey, unitRect: CGRect) {
-        guard let image = image, let pageLayer = pageLayers[key.page], pageLayer.tiles[key] == nil else { return }
+    private func install(_ surface: IOSurface?, for key: TileKey, unitRect: CGRect) {
+        guard let surface = surface, let pageLayer = pageLayers[key.page], pageLayer.tiles[key] == nil else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let tile = TileLayer()
         tile.unitRect = unitRect
-        tile.bytes = image.bytesPerRow * image.height
-        tile.contents = image
+        tile.bytes = surface.allocationSize
+        tile.contents = surface
+        tile.isOpaque = true
         tile.frame = unitRect.applying(CGAffineTransform(scaleX: scale, y: scale))
         pageLayer.addSublayer(tile)
         pageLayer.tiles[key] = tile

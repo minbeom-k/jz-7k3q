@@ -21,13 +21,13 @@ jobs:
       - run: ./test.sh
       - name: Memory
         if: always()
-        run: for mode in slim keep pdfview; do ./build/tests bench $mode; done
+        run: for mode in slim slim2x pdfview; do ./build/tests bench $mode; done
       - name: Drive
         if: always()
         run: |
           mkdir -p /tmp/shots
           ./build/tests show /tmp/shots
-          (./build/tests bench slim & sleep 22; footprint tests | head -40)
+          (./build/tests bench slim2x & sleep 24; footprint tests | head -16)
           cat > /tmp/make.swift <<'SWIFT'
           import AppKit
           import PDFKit

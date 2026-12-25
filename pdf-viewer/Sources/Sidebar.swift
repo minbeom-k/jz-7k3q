@@ -125,7 +125,10 @@ final class SidebarController: NSViewController {
         case .pages:
             guard visiblePages.upperBound < pagesTable.numberOfRows else { return }
             pagesTable.selectRowIndexes(IndexSet(integersIn: visiblePages), byExtendingSelection: false)
-            if scrolls { pagesTable.scrollRowToVisible(visiblePages.lowerBound) }
+            if scrolls {
+                pagesTable.scrollRowToVisible(visiblePages.upperBound)
+                pagesTable.scrollRowToVisible(visiblePages.lowerBound)
+            }
         case .outline:
             var current: Int?
             for row in 0..<outlineView.numberOfRows {
@@ -158,9 +161,8 @@ final class SidebarController: NSViewController {
         epoch += 1
         for page in pages { thumbnails[page] = nil }
         thumbnailOrder.removeAll { pages.contains($0) }
-        guard isViewLoaded else { return }
-        let rows = pages.filter { $0 < pagesTable.numberOfRows }
-        pagesTable.reloadData(forRowIndexes: IndexSet(rows), columnIndexes: IndexSet(integer: 0))
+        // 새로 그릴 때까지는 전에 그린 것을 보여 준다. 안 보이는 줄은 보일 때 그린다.
+        if isViewLoaded { pages.forEach(requestThumbnail) }
     }
 
     func suspend() {

@@ -83,7 +83,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
         sidebarItem.maximumThickness = 340
         sidebarItem.canCollapse = true
         let contentItem = NSSplitViewItem(viewController: content)
-        contentItem.minimumThickness = 420  // 창이 이보다 좁아지면 사이드바가 저절로 접힌다
+        contentItem.minimumThickness = 420
         split.addSplitViewItem(sidebarItem)
         split.addSplitViewItem(contentItem)
         split.splitView.dividerStyle = .thin
