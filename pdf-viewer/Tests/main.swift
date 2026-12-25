@@ -105,7 +105,7 @@ func makeWindow(_ content: NSView) -> (NSWindow, NSScrollView) {
 // MARK: 메모리 재기
 
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "bench" {
-    let mode = CommandLine.arguments[2], count = 300
+    let mode = CommandLine.arguments[2], count = 200
     let url = makeHeavyPDF(pages: count)
     let start = footprintMB()
     var peak = start

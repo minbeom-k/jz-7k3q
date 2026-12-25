@@ -346,7 +346,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func openInPreview(_ sender: Any?) {
         guard let preview = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") else { return }
-        NSWorkspace.shared.open([pageView.file.url], withApplicationAt: preview, configuration: .init())
+        NSWorkspace.shared.open([pageView.file.url], withApplicationAt: preview,
+                                configuration: NSWorkspace.OpenConfiguration())
     }
 }
 
